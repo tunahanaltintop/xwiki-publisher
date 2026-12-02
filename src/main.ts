@@ -12,6 +12,8 @@ import {
 	pageDisplayName,
 	parseSpaceInput,
 	serializeReference,
+	splitSpaceReference,
+	isUnder,
 } from "./location";
 import { choose, chooseFolder, MentionInput, prompt, promptText } from "./modals";
 import { DeletedNote, deletionBlocker, deletionOrder, noteBasename } from "./deletions";
@@ -58,12 +60,18 @@ interface NotePublishResult {
 /** A note with local changes to publish: never synced with XWiki (`added`), edited since its last sync (`modified`), or removed from the vault (`deleted`). */
 export type NoteChange = { path: string; status: "added" | "modified"; file: TFile } | { path: string; status: "deleted"; file: null; note: DeletedNote };
 
-/** A note that pulling would change: its page on XWiki is newer than the note, or gone. */
+/**
+ * A note that pulling would change: its page on XWiki is newer than the note, or gone; or, in a check of the space, a
+ * page that no synced note shows (`new`), listed at the path pulling would write it to.
+ */
 export interface IncomingChange {
 	path: string;
-	file: TFile;
+	/** The note; for a `new` page, the note already at its path that belongs to it, if any. */
+	file: TFile | null;
+	/** The page, as the check found it. */
+	location: PageLocation;
 	state: IncomingState;
-	/** Version of the page at the last sync of the note. */
+	/** Version of the page at the last sync of the note; empty for a `new` page. */
 	version: string;
 	/** Version of the page on XWiki now; missing when the page is gone. */
 	remoteVersion?: string;
@@ -72,9 +80,11 @@ export interface IncomingChange {
 /** Result of the last check of the notes of the vault against their pages. */
 export interface IncomingCheck {
 	time: number;
-	/** Notes compared with their page. */
+	/** Space whose pages were compared with the vault, as typed in the settings; `null` when the synced notes were. */
+	space: string | null;
+	/** Notes and pages compared. */
 	checked: number;
-	/** Notes with a sync record, which a check compares. */
+	/** Notes and pages the check compares: the notes with a sync record, or below the space, its pages too. */
 	total: number;
 	changes: IncomingChange[];
 	/** Notes that could not be compared, with the reason. */
@@ -393,13 +403,13 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			this.app.vault.on("rename", (file, oldPath) => {
 				this.sync.onRename(file, oldPath);
 				// The incoming notes follow their files; a moved folder moves the notes in it.
-				for (const change of this.incoming?.changes ?? []) change.path = change.file.path;
+				for (const change of this.incoming?.changes ?? []) if (change.file) change.path = change.file.path;
 			}),
 		);
 		this.registerEvent(
 			this.app.vault.on("delete", (file) => {
 				this.sync.onDelete(file);
-				if (this.incoming) this.incoming.changes = this.incoming.changes.filter((change) => this.app.vault.getFileByPath(change.file.path) === change.file);
+				if (this.incoming) this.incoming.changes = this.incoming.changes.filter((change) => !change.file || this.app.vault.getFileByPath(change.file.path) === change.file);
 			}),
 		);
 		this.registerEvent(this.app.vault.on("create", (file) => this.sync.onCreate(file)));
@@ -1660,7 +1670,9 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			const page: DiffSide = state.remote
 				? { label: `XWiki · version ${state.remote.version}`, text: state.page }
 				: { label: "XWiki", text: null, missing: "the page is not on XWiki" };
-			const note: DiffSide = file ? { label: `Vault · ${file.path}`, text: state.note } : { label: "Vault", text: null, missing: "the note was deleted from the vault" };
+			const note: DiffSide = file
+				? { label: `Vault · ${file.path}`, text: state.note }
+				: { label: "Vault", text: null, missing: outgoing ? "the note was deleted from the vault" : "the page has no note in the vault yet" };
 			return outgoing ? [page, note] : [note, page];
 		};
 		// Which lines of the note and of the page a block covers.
@@ -1862,79 +1874,130 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 
 	/** Removes a note from the incoming notes once it was pulled or published. */
 	private settleIncoming(file: TFile): void {
+		this.dropIncoming((change) => change.file === file);
+	}
+
+	private dropIncoming(drop: (change: IncomingChange) => boolean): void {
 		if (!this.incoming) return;
-		const left = this.incoming.changes.filter((change) => change.file !== file);
+		const left = this.incoming.changes.filter((change) => !drop(change));
 		if (left.length === this.incoming.changes.length) return;
 		this.incoming.changes = left;
 		this.changed();
 	}
 
 	/**
-	 * Compares every note that was published or pulled with its page on XWiki, and keeps the ones that a pull would
-	 * change, for the source control tab. Only pages are read: nothing in the vault or on XWiki changes.
+	 * Compares the vault with XWiki and keeps what a pull would change, for the source control tab. As the setting
+	 * *checkScope* says, it compares every note that was published or pulled with its page, or every page at or below
+	 * the default space with the vault: then pages that no synced note shows are listed too, as new. Only pages are
+	 * read: nothing in the vault or on XWiki changes.
 	 */
 	async checkIncoming(): Promise<void> {
 		await this.exclusive("Checking XWiki…", async () => {
 			const client = this.clientOrNotice();
 			if (!client) return;
 			this.sync.reconcileRecords();
-			const notes = this.publishableNotes().filter((file) => this.syncState[file.path]);
+			const space = this.settings.checkScope === "space" ? this.settings.defaultSpace : null;
+			const root = space === null ? null : splitSpaceReference(space);
+			const spaceName = root?.length ? `"${root.join(".")}"` : "the wiki";
+			const synced = this.publishableNotes().filter((file) => this.syncState[file.path]);
 			const changes: IncomingChange[] = [];
 			const failures = new Map<string, string[]>();
 			let checked = 0;
 			let failed = 0;
 			let cancelled = false;
 			this.cancellable = true;
-			const queue = [...notes];
+
+			// The notes to compare with their page; in a check of the space, those below it and its pages without one.
+			const items: { location: PageLocation; file: TFile | null }[] = [];
+			// Every ancestor of a listed page has children: pulling it writes a folder note.
+			const parents = new Set<string>();
+			if (root) {
+				let pages: PageLocation[];
+				try {
+					pages = await this.sync.findPagesUnder(client, root, (message) => this.progress(message));
+				} catch (error) {
+					this.report(`Checking ${spaceName} on XWiki failed: listing its pages failed: ${errorMessage(error)}`, true);
+					return;
+				}
+				for (const file of synced) {
+					const location = this.locate(file);
+					if (isUnder(location.spaces, root)) items.push({ location, file });
+				}
+				const known = new Set(items.map((item) => serializeReference(item.location)));
+				for (const location of pages) {
+					const chain = pageChain(location);
+					for (let k = 1; k < chain.length; k++) parents.add(serializeReference({ spaces: chain.slice(0, k), page: "WebHome" }));
+					if (!known.has(serializeReference(location))) items.push({ location, file: null });
+				}
+				if (pages.length === 0) failures.set("no page found on XWiki, or no view right on them", [`Pages below ${spaceName}`]);
+			} else {
+				for (const file of synced) items.push({ location: this.locate(file), file });
+			}
+
+			const titleCache = new Map<string, string>();
+			const claims = new Map<string, string>();
+			const queue = [...items];
 			const worker = async () => {
-				for (let file = queue.shift(); file; file = queue.shift()) {
+				for (let item = queue.shift(); item; item = queue.shift()) {
 					if (this.cancelRequested) {
 						cancelled = true;
 						return;
 					}
-					const version = this.syncState[file.path]?.version ?? "";
+					const { location, file } = item;
 					try {
-						const remote = await client.getPage(this.locate(file));
-						const state = await this.sync.incomingState(file, remote);
-						if (state) changes.push({ path: file.path, file, state, version, remoteVersion: remote?.version });
+						const remote = await client.getPage(location);
+						if (file) {
+							const state = await this.sync.incomingState(file, remote);
+							const version = this.syncState[file.path]?.version ?? "";
+							if (state) changes.push({ path: file.path, file, location, state, version, remoteVersion: remote?.version });
+						} else if (remote) {
+							// Gone since it was listed: nothing to import.
+							const target = await this.sync.newPageTarget(client, location, remote, { titleCache, parents, claims });
+							changes.push({ path: target.path, file: target.file, location, state: { status: "new" }, version: "", remoteVersion: remote.version });
+						}
 						checked++;
 					} catch (error) {
 						const message = errorMessage(error);
-						failures.set(message, [...(failures.get(message) ?? []), file.basename]);
+						failures.set(message, [...(failures.get(message) ?? []), file?.basename ?? pageDisplayName(location)]);
 						failed++;
 					}
-					this.progress(`Checking XWiki ${checked + failed}/${notes.length}…`);
+					this.progress(`Checking XWiki ${checked + failed}/${items.length}…`);
 				}
 			};
-			await Promise.all(Array.from({ length: Math.min(CHECK_CONCURRENCY, notes.length) }, worker));
+			await Promise.all(Array.from({ length: Math.min(CHECK_CONCURRENCY, items.length) }, worker));
 			this.incoming = {
 				time: Date.now(),
+				space,
 				checked,
-				total: notes.length,
+				total: items.length,
 				changes: changes.sort((a, b) => a.path.localeCompare(b.path)),
 				failures: [...failures].map(([message, names]) => `${names.join(", ")}: ${message}`),
 				cancelled,
 			};
-			const conflicts = changes.filter((change) => change.state.status === "conflict").length;
-			const missing = changes.filter((change) => change.state.status === "missing").length;
-			const behind = changes.length - missing;
+			const count = (status: IncomingState["status"]) => changes.filter((change) => change.state.status === status).length;
+			const conflicts = count("conflict");
+			const missing = count("missing");
+			const added = count("new");
+			const behind = changes.length - missing - added;
 			const parts = [
 				behind === 0 ? "every note is up to date" : `${behind} note(s) to pull`,
+				added > 0 ? `${added} page(s) not in the vault yet` : "",
 				conflicts > 0 ? `${conflicts} changed on both sides` : "",
 				missing > 0 ? `${missing} page(s) no longer on XWiki` : "",
-				failed > 0 ? `${failed} could not be checked: ${this.incoming.failures.join("; ")}` : "",
-				cancelled ? `${notes.length - checked - failed} not checked (cancelled)` : "",
+				failures.size > 0 ? `${failed > 0 ? `${failed} could not be checked: ` : ""}${this.incoming.failures.join("; ")}` : "",
+				cancelled ? `${items.length - checked - failed} not checked (cancelled)` : "",
 			].filter(Boolean);
-			this.report(`XWiki check of ${checked} note(s): ${parts.join("; ")}.`, failed > 0 || conflicts > 0, 10000);
+			const what = root ? `${spaceName} (${checked} page(s) and note(s))` : `${checked} note(s)`;
+			this.report(`XWiki check of ${what}: ${parts.join("; ")}.`, failures.size > 0 || conflicts > 0, 10000);
 		}, "incoming");
 	}
 
 	/**
-	 * Pulls the selected incoming notes, parent pages first. Notes edited in the vault whose page changed too are
-	 * written next to the note (keep both) or over it, as the user chooses once for all of them.
+	 * Pulls the selected incoming notes, parent pages first; new pages are imported. Notes edited in the vault whose
+	 * page changed too are written next to the note (keep both) or over it, as the user chooses once for all of them.
 	 */
 	async pullIncoming(changes: IncomingChange[]): Promise<void> {
-		const pullable = changes.filter((change) => change.state.status !== "missing");
+		const pullable = changes.filter((change) => change.state.status !== "missing" && !(change.file && isConflictCopy(change.file)));
 		if (pullable.length === 0) return;
 		if (this.busy) {
 			new Notice(`XWiki Publisher is busy: ${this.busy}`);
@@ -1943,7 +2006,7 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 		const conflicts = pullable.filter((change) => change.state.status === "conflict");
 		let conflict: "copy" | "overwrite" = "copy";
 		if (conflicts.length > 0) {
-			const names = conflicts.slice(0, 10).map((change) => change.file.basename);
+			const names = conflicts.slice(0, 10).map((change) => noteBasename(change.path));
 			if (conflicts.length > names.length) names.push(`and ${conflicts.length - names.length} more`);
 			const choice = await choose<"copy" | "overwrite" | null>(
 				this.app,
@@ -1959,12 +2022,16 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			if (!choice) return;
 			conflict = choice;
 		}
-		const files = this.publishOrder(pullable.map((change) => change.file));
-		const label = files.length === 1 ? `"${files[0].basename}"` : `${files.length} notes`;
-		await this.exclusive(`pulling ${label}`, () => this.doPullIncoming(files, label, conflict), "incoming");
+		// Outermost pages first, so folder notes are written before the pages below them. A synced note is pulled
+		// from the page it maps to now; a new page from where the check found it.
+		const items = pullable
+			.map((change) => ({ change, location: change.state.status === "new" ? change.location : change.file ? this.locate(change.file) : change.location }))
+			.sort((a, b) => pageChain(a.location).length - pageChain(b.location).length || a.change.path.localeCompare(b.change.path));
+		const label = items.length === 1 ? `"${noteBasename(items[0].change.path)}"` : `${items.length} notes`;
+		await this.exclusive(`pulling ${label}`, () => this.doPullIncoming(items, label, conflict), "incoming");
 	}
 
-	private async doPullIncoming(files: TFile[], label: string, conflict: "copy" | "overwrite"): Promise<void> {
+	private async doPullIncoming(items: { change: IncomingChange; location: PageLocation }[], label: string, conflict: "copy" | "overwrite"): Promise<void> {
 		const client = this.clientOrNotice();
 		if (!client) return;
 		const counts: Record<PullOutcome | "failed", number> = { created: 0, updated: 0, unchanged: 0, conflict: 0, missing: 0, cancelled: 0, failed: 0 };
@@ -1975,29 +2042,47 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			const index = this.sync.buildIndex();
 			const titleCache = new Map<string, string>();
 			const claims = new Map<string, string>();
+			// New pages with new pages below them become folder notes.
+			const parents = new Set<string>();
+			for (const { change, location } of items) {
+				if (change.state.status !== "new") continue;
+				const chain = pageChain(location);
+				for (let k = 1; k < chain.length; k++) parents.add(serializeReference({ spaces: chain.slice(0, k), page: "WebHome" }));
+			}
 			await this.sync.batch(async () => {
-				for (const [i, file] of files.entries()) {
+				for (const [i, { change, location }] of items.entries()) {
 					if (this.cancelRequested) {
-						counts.cancelled += files.length - i;
+						counts.cancelled += items.length - i;
 						break;
 					}
-					this.progress(`Pulling ${i + 1}/${files.length}: ${file.basename}`);
+					const name = noteBasename(change.path);
+					this.progress(`Pulling ${i + 1}/${items.length}: ${name}`);
 					try {
-						const result = await this.sync.pull(client, this.locate(file), { file, interactive: false, conflict, index, titleCache, claims });
+						const isNew = change.state.status === "new";
+						const result = await this.sync.pull(client, location, {
+							file: change.file ?? undefined,
+							interactive: false,
+							conflict,
+							index,
+							titleCache,
+							claims,
+							parents: isNew ? parents : undefined,
+						});
 						counts[result.outcome]++;
-						if (result.outcome === "conflict") conflicts.push(file.basename);
-						if (isSettled(result.outcome)) this.settleIncoming(file);
+						if (result.outcome === "conflict") conflicts.push(name);
+						if (isSettled(result.outcome)) this.dropIncoming((other) => other === change || (change.file !== null && other.file === change.file));
 					} catch (error) {
-						console.error(`XWiki Publisher: failed to pull ${file.path}`, error);
+						console.error(`XWiki Publisher: failed to pull ${change.path}`, error);
 						counts.failed++;
 						const message = errorMessage(error);
-						failures.set(message, [...(failures.get(message) ?? []), file.basename]);
+						failures.set(message, [...(failures.get(message) ?? []), name]);
 					}
 					await this.sync.checkpoint();
 				}
 			});
 		} finally {
 			const parts = [
+				counts.created > 0 ? `${counts.created} imported` : "",
 				`${counts.updated} updated`,
 				counts.unchanged > 0 ? `${counts.unchanged} already up to date` : "",
 				conflicts.length > 0 ? `${conflicts.length} kept with the XWiki version next to them: ${conflicts.join(", ")}` : "",

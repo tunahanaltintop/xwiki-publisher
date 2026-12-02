@@ -265,6 +265,14 @@
 	color: var(--color-red);
 }
 
+.xwiki-change-status.mod-incoming-new {
+	color: var(--color-green);
+}
+
+.xwiki-check-scope {
+	max-width: 9em;
+}
+
 .xwiki-change-status.mod-incoming-missing {
 	color: var(--text-faint);
 }

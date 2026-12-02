@@ -3,6 +3,7 @@ import { noteBasename } from "./deletions";
 import { FM_PAGE, FM_REFERENCE, FM_SPACE, FM_SYNTAX, FM_TITLE, FM_URL, folderForNote, pageDisplayName } from "./location";
 import type XWikiPublisherPlugin from "./main";
 import type { IncomingChange, NoteChange } from "./main";
+import type { CheckScope } from "./settings";
 
 export const VIEW_TYPE_XWIKI = "xwiki-publisher-panel";
 
@@ -52,12 +53,22 @@ const STATUS_TOOLTIP: Record<NoteChange["status"], string> = {
 	deleted: "Deleted: publishing deletes its XWiki page",
 };
 
-const INCOMING_LETTER: Record<IncomingChange["state"]["status"], string> = { updated: "U", conflict: "C", missing: "R" };
+const INCOMING_LETTER: Record<IncomingChange["state"]["status"], string> = { updated: "U", conflict: "C", missing: "R", new: "A" };
+
+const CHECK_SCOPES: { value: CheckScope; label: string }[] = [
+	{ value: "notes", label: "Synced notes" },
+	{ value: "space", label: "Whole space" },
+];
 
 function incomingTooltip(change: IncomingChange): string {
 	const state = change.state;
 	const versions = `version ${change.version} → ${change.remoteVersion ?? "?"}`;
 	if (state.status === "missing") return "Removed: the page is no longer on XWiki, or you cannot see it. Nothing to pull.";
+	if (state.status === "new") {
+		return change.file
+			? `On XWiki (version ${change.remoteVersion ?? "?"}), and the note at this path was never synced with it: pulling compares them, and keeps both when they differ`
+			: `Added on XWiki (version ${change.remoteVersion ?? "?"}): not in the vault yet; pulling imports it here`;
+	}
 	if (state.status === "conflict") return `Changed on XWiki (${versions}) and edited in the vault: pulling asks whether to keep both or overwrite the note`;
 	switch (state.reason) {
 		case "content":
@@ -132,7 +143,13 @@ export class XWikiPanelView extends ItemView {
 		tooltip: (change) => `${change.path}\n${incomingTooltip(change)}`,
 		struck: (change) => change.state.status === "missing",
 		// What pulling would change in the vault: the note is the old version.
-		compare: (change) => void this.plugin.showDifferences("incoming", change.file, this.plugin.locate(change.file), noteBasename(change.path)),
+		compare: (change) =>
+			void this.plugin.showDifferences(
+				"incoming",
+				change.file,
+				change.state.status !== "new" && change.file ? this.plugin.locate(change.file) : change.location,
+				noteBasename(change.path),
+			),
 	};
 	private readonly requestScan = debounce(
 		() => {
@@ -402,8 +419,26 @@ export class XWikiPanelView extends ItemView {
 		all.createSpan({ text: "Select all" });
 
 		const actions = toolbar.createDiv({ cls: "xwiki-changes-actions" });
+		const settings = this.plugin.settings;
+		const space = settings.defaultSpace ? `"${settings.defaultSpace}"` : "the wiki";
+		const scopeTooltip: Record<CheckScope, string> = {
+			notes: "Compare every note published or pulled with its page on XWiki",
+			space: `Compare every page at or below ${space} on XWiki with the vault, also the pages that have no note yet (default space in the settings)`,
+		};
+		const scope = actions.createEl("select", { cls: "dropdown xwiki-check-scope" });
+		for (const option of CHECK_SCOPES) {
+			scope.createEl("option", { value: option.value, text: option.value === "space" && !settings.defaultSpace ? "Whole wiki" : option.label });
+		}
+		scope.value = settings.checkScope;
+		scope.disabled = this.plugin.busy !== null;
+		scope.setAttr("aria-label", "What Check XWiki compares");
+		setTooltip(scope, `What Check XWiki compares. ${scopeTooltip[settings.checkScope]}.`);
+		scope.addEventListener("change", () => {
+			settings.checkScope = scope.value === "space" ? "space" : "notes";
+			void this.plugin.saveSettings();
+		});
 		const checkButton = actions.createEl("button", { text: "Check XWiki" });
-		setTooltip(checkButton, "Compare every note published or pulled with its page on XWiki");
+		setTooltip(checkButton, scopeTooltip[settings.checkScope]);
 		checkButton.disabled = this.plugin.busy !== null;
 		checkButton.addEventListener("click", () => void this.plugin.checkIncoming());
 		const pull = actions.createEl("button", { cls: "mod-cta", text: selected.length > 0 ? `Pull (${selected.length})` : "Pull" });
@@ -415,17 +450,24 @@ export class XWikiPanelView extends ItemView {
 			const root = this.changeRow(tree, 0, section.key, "Incoming from XWiki");
 			root.addClass("xwiki-change-root");
 			if (!this.collapsed.has(section.key)) {
-				tree.createDiv({ cls: "xwiki-panel-hint xwiki-changes-empty", text: "Select Check XWiki to find the notes whose page changed on XWiki." });
+				const text =
+					settings.checkScope === "space"
+						? `Select Check XWiki to compare the pages at or below ${space} on XWiki with the vault.`
+						: "Select Check XWiki to find the notes whose page changed on XWiki.";
+				tree.createDiv({ cls: "xwiki-panel-hint xwiki-changes-empty", text });
 			}
 			return;
 		}
 		const time = new Date(check.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 		const notes = [
-			`Checked ${check.checked} of ${check.total} notes at ${time}.`,
+			check.space === null
+				? `Checked ${check.checked} of ${check.total} notes at ${time}.`
+				: `Checked ${check.checked} of ${check.total} notes and pages at or below ${check.space ? `"${check.space}"` : "the wiki"} at ${time}.`,
 			check.cancelled ? "The check was cancelled." : "",
 			check.failures.length > 0 ? `Not checked: ${check.failures.join("; ")}` : "",
 		].filter(Boolean);
-		this.renderTree(tree, section, "Incoming from XWiki", changes, "Every checked note is up to date with its page.", notes.join(" "));
+		const empty = check.space === null ? "Every checked note is up to date with its page." : "The vault is up to date with every checked page.";
+		this.renderTree(tree, section, "Incoming from XWiki", changes, empty, notes.join(" "));
 	}
 
 	/** A list as a tree below its root row: below the folders of the notes, or flat. */

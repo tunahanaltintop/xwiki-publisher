@@ -122,15 +122,22 @@ published or pulled; the **Refresh** button scans the vault again.
   marked **D**, see [Deleted notes](#deleted-notes).
 
 Below it, **Incoming from XWiki** lists the notes that pulling would change: their page on XWiki is newer than the
-note. **Check XWiki** compares every note that was published or pulled with its page (it reads each page, four at a
-time, and can be cancelled from the panel); nothing is changed in the vault or on XWiki. The letter at the right of
-each row tells what was found, and its tooltip gives the versions:
+note. **Check XWiki** reads each page, four at a time, and can be cancelled from the panel; nothing is changed in the
+vault or on XWiki. The menu next to it chooses what it compares (it is remembered):
+
+- **Synced notes** (the default): every note that was published or pulled is compared with its page.
+- **Whole space**: every page at or below the *Default space* of the settings (the whole wiki when it is empty) is
+  compared with the vault. Synced notes whose page is below it are compared as above, and pages that no synced note
+  shows are listed as **A**, at the path pulling would write them to. Synced notes of other spaces are not checked.
+
+The letter at the right of each row tells what was found, and its tooltip gives the versions:
 
 | Letter | Meaning |
 | --- | --- |
 | **U** (blue) | Updated on XWiki: the page has a newer version. Also when only comments or attachments are new (the text of the note stays), and for notes pulled before mentions were shown as links. |
 | **C** (red) | Changed on both sides: the page changed, and the note was edited since its last sync. |
 | **R** (grey) | Removed: the page is no longer on XWiki, or you cannot see it. It cannot be selected. |
+| **A** (green) | Added on XWiki: the page is not in the vault yet (*Whole space* only). Pulling imports it, like a space sync. |
 
 - The list shows the result of the last check; check again to update it. Notes that are pulled or published leave
   it, and it follows notes that are renamed or deleted.

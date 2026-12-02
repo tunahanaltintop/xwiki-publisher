@@ -69,7 +69,14 @@ export interface XWikiPublisherSettings {
 	 * comment, lists the work packages whose key starts so. Empty to turn this off.
 	 */
 	workPackagePrefixes: string;
+	/**
+	 * What *Check XWiki* compares: every note that was published or pulled with its page (`notes`), or every page at or
+	 * below the default space with the vault (`space`), which also finds pages that have no note yet.
+	 */
+	checkScope: CheckScope;
 }
+
+export type CheckScope = "notes" | "space";
 
 export const DEFAULT_SETTINGS: XWikiPublisherSettings = {
 	baseUrl: "",
@@ -101,6 +108,7 @@ export const DEFAULT_SETTINGS: XWikiPublisherSettings = {
 	openProjectUrl: "",
 	openProjectTokenSecretId: "",
 	workPackagePrefixes: "",
+	checkScope: "notes",
 };
 
 /** One row of the settings tab, rendered through the declarative settings API. */

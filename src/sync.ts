@@ -132,7 +132,9 @@ export type IncomingState =
 	/** The content of the page changed, and the note was edited since its last sync. */
 	| { status: "conflict"; reason: "content" }
 	/** The page is no longer on XWiki, or cannot be seen anymore. */
-	| { status: "missing" };
+	| { status: "missing" }
+	/** The page is on XWiki, and no note of the vault was synced with it: pulling imports it. */
+	| { status: "new" };
 
 /** What showing the comments and mentions of a page in its open note found. */
 export interface ShownRefresh {
@@ -898,6 +900,22 @@ export class SyncService {
 		return hasChildren ? normalizePath(vaultPathFor(location, this.syncFolder, names, this.host.settings)) : leaf;
 	}
 
+	/**
+	 * Where pulling a page that no synced note shows would write it, as `pull` finds it: the note already there that
+	 * belongs to the page (never synced, for example), or the first free path. Nothing in the vault changes.
+	 */
+	async newPageTarget(
+		client: XWikiClient,
+		location: PageLocation,
+		remote: RemotePage,
+		options: Pick<PullOptions, "titleCache" | "parents" | "claims">,
+	): Promise<{ path: string; file: TFile | null }> {
+		const expected = await this.expectedPath(client, location, remote, { interactive: false, index: new Map(), ...options });
+		const candidate = this.app.vault.getFileByPath(expected);
+		if (candidate && serializeReference(this.locate(candidate)) === serializeReference(location)) return { path: candidate.path, file: candidate };
+		return { path: this.availablePath(expected), file: null };
+	}
+
 	/** Sync folder path, or "" for the vault root. */
 	private get syncFolder(): string {
 		const folder = this.host.settings.syncFolder.trim();
@@ -1364,7 +1382,7 @@ export class SyncService {
 	}
 
 	/** Lists pages at or below `root`: from the space listing first, then with a query as a fallback. */
-	private async findPagesUnder(client: XWikiClient, root: string[], progress: (message: string) => void): Promise<PageLocation[]> {
+	async findPagesUnder(client: XWikiClient, root: string[], progress: (message: string) => void): Promise<PageLocation[]> {
 		progress("Listing XWiki spaces…");
 		const all = await client.listSpaces();
 		const spaces = all.filter((space) => isUnder(space, root));
