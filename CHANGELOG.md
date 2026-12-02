@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.0
+
+- **Check XWiki for the whole space**: a menu next to **Check XWiki** in the *Source control* tab chooses what it compares, and is remembered. *Synced notes*, the default, compares every note that was published or pulled with its page, as before. *Whole space* compares every page at or below the *Default space* of the settings (the whole wiki when it is empty) with the vault: notes whose page is below it are compared as before, and pages that no note shows are listed as **A** (green), at the path pulling would write them to. **Pull** imports them like a space sync, parent pages first.
+
 ## 1.10.0
 
 - **Work packages as issue macros**: XWiki's issue macro (`{{issue key="PROJ-42"/}}`) is shown in the note as a link that opens the work package in OpenProject (`[PROJ-42](…/wp/PROJ-42)`), also in notes pulled before, and is published as the macro it was. Other links to work packages stay links. Publishing links the page to the work packages of its issue macros in OpenProject, like the links to them.
