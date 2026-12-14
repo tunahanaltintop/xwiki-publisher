@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.12.0
+
+- **Pulling deletions**: notes listed as **R** in *Incoming from XWiki*, whose page is no longer on XWiki, and the folders above them can be selected. **Pull** asks for a confirmation, looks each page up again, and moves the notes whose page is still gone to the trash, children first, with the folders this leaves empty. A note edited in the vault since its last sync is kept and named in the report; a page that came back is pulled instead. These notes are not listed as deletions to publish: nothing is deleted on XWiki.
+
 ## 1.11.0
 
 - **Check XWiki for the whole space**: a menu next to **Check XWiki** in the *Source control* tab chooses what it compares, and is remembered. *Synced notes*, the default, compares every note that was published or pulled with its page, as before. *Whole space* compares every page at or below the *Default space* of the settings (the whole wiki when it is empty) with the vault: notes whose page is below it are compared as before, and pages that no note shows are listed as **A** (green), at the path pulling would write them to. **Pull** imports them like a space sync, parent pages first.
