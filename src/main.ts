@@ -1997,11 +1997,28 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 	 * page changed too are written next to the note (keep both) or over it, as the user chooses once for all of them.
 	 */
 	async pullIncoming(changes: IncomingChange[]): Promise<void> {
-		const pullable = changes.filter((change) => change.state.status !== "missing" && !(change.file && isConflictCopy(change.file)));
-		if (pullable.length === 0) return;
+		const usable = changes.filter((change) => !(change.file && isConflictCopy(change.file)));
+		const pullable = usable.filter((change) => change.state.status !== "missing");
+		const gone = usable.filter((change): change is IncomingChange & { file: TFile } => change.state.status === "missing" && change.file !== null);
+		if (pullable.length === 0 && gone.length === 0) return;
 		if (this.busy) {
 			new Notice(`XWiki Publisher is busy: ${this.busy}`);
 			return;
+		}
+		if (gone.length > 0) {
+			const names = gone.slice(0, 10).map((change) => noteBasename(change.path));
+			if (gone.length > names.length) names.push(`and ${gone.length - names.length} more`);
+			const confirmed = await choose(
+				this.app,
+				"Pull deletions from XWiki",
+				`${gone.length} of the notes have no page on XWiki any more: ${names.join(", ")}. ` +
+					"Each page is looked up again first. The notes whose page is still gone are moved to the trash, with the folders this leaves empty; notes edited in the vault since their last sync are kept. Nothing is deleted on XWiki.",
+				[
+					{ label: "Move to trash", value: true, warning: true },
+					{ label: "Cancel", value: false },
+				],
+			);
+			if (!confirmed) return;
 		}
 		const conflicts = pullable.filter((change) => change.state.status === "conflict");
 		let conflict: "copy" | "overwrite" = "copy";
@@ -2027,14 +2044,26 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 		const items = pullable
 			.map((change) => ({ change, location: change.state.status === "new" ? change.location : change.file ? this.locate(change.file) : change.location }))
 			.sort((a, b) => pageChain(a.location).length - pageChain(b.location).length || a.change.path.localeCompare(b.change.path));
-		const label = items.length === 1 ? `"${noteBasename(items[0].change.path)}"` : `${items.length} notes`;
-		await this.exclusive(`pulling ${label}`, () => this.doPullIncoming(items, label, conflict), "incoming");
+		// Pages below first, so a folder is empty once its folder note goes.
+		const removals = gone
+			.map((change) => ({ change, location: this.locate(change.file) }))
+			.sort((a, b) => pageChain(b.location).length - pageChain(a.location).length || a.change.path.localeCompare(b.change.path));
+		const total = items.length + removals.length;
+		const label = total === 1 ? `"${noteBasename((items[0] ?? removals[0]).change.path)}"` : `${total} notes`;
+		await this.exclusive(`pulling ${label}`, () => this.doPullIncoming(items, removals, label, conflict), "incoming");
 	}
 
-	private async doPullIncoming(items: { change: IncomingChange; location: PageLocation }[], label: string, conflict: "copy" | "overwrite"): Promise<void> {
+	private async doPullIncoming(
+		items: { change: IncomingChange; location: PageLocation }[],
+		removals: { change: IncomingChange & { file: TFile }; location: PageLocation }[],
+		label: string,
+		conflict: "copy" | "overwrite",
+	): Promise<void> {
 		const client = this.clientOrNotice();
 		if (!client) return;
 		const counts: Record<PullOutcome | "failed", number> = { created: 0, updated: 0, unchanged: 0, conflict: 0, missing: 0, cancelled: 0, failed: 0 };
+		let removed = 0;
+		const kept: string[] = [];
 		const failures = new Map<string, string[]>();
 		const conflicts: string[] = [];
 		try {
@@ -2079,18 +2108,51 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 					}
 					await this.sync.checkpoint();
 				}
+				for (const [i, { change, location }] of removals.entries()) {
+					if (this.cancelRequested) {
+						counts.cancelled += removals.length - i;
+						break;
+					}
+					const name = noteBasename(change.path);
+					this.progress(`Removing ${i + 1}/${removals.length}: ${name}`);
+					try {
+						const file = change.file;
+						if (this.app.vault.getFileByPath(file.path) !== file) continue;
+						// Only a page that is still gone takes its note with it; one that came back is pulled instead.
+						const remote = await client.getPage(location);
+						if (remote) {
+							const result = await this.sync.pull(client, location, { file, remote, interactive: false, conflict, index: this.sync.buildIndex() });
+							counts[result.outcome]++;
+							if (result.outcome === "conflict") conflicts.push(name);
+							if (isSettled(result.outcome)) this.settleIncoming(file);
+						} else if (this.sync.isLocallyChanged(file, await this.app.vault.cachedRead(file))) {
+							kept.push(name);
+						} else {
+							await this.sync.removeGone(file);
+							removed++;
+						}
+					} catch (error) {
+						console.error(`XWiki Publisher: failed to remove ${change.path}`, error);
+						counts.failed++;
+						const message = errorMessage(error);
+						failures.set(message, [...(failures.get(message) ?? []), name]);
+					}
+				}
 			});
 		} finally {
+			const pulled = items.length > 0;
 			const parts = [
 				counts.created > 0 ? `${counts.created} imported` : "",
-				`${counts.updated} updated`,
+				pulled || counts.updated > 0 ? `${counts.updated} updated` : "",
+				removed > 0 ? `${removed} moved to the trash: their page is no longer on XWiki` : "",
+				kept.length > 0 ? `${kept.length} kept, edited in the vault though their page is no longer on XWiki: ${kept.join(", ")}` : "",
 				counts.unchanged > 0 ? `${counts.unchanged} already up to date` : "",
 				conflicts.length > 0 ? `${conflicts.length} kept with the XWiki version next to them: ${conflicts.join(", ")}` : "",
 				counts.missing > 0 ? `${counts.missing} no longer on XWiki` : "",
 				counts.failed > 0 ? `${counts.failed} failed: ${[...failures].map(([message, names]) => `${names.join(", ")}: ${message}`).join("; ")}` : "",
 				counts.cancelled > 0 ? `${counts.cancelled} not pulled (cancelled)` : "",
 			].filter(Boolean);
-			this.report(`XWiki pull of ${label} finished: ${parts.join("; ")}.`, counts.failed > 0 || conflicts.length > 0, 10000);
+			this.report(`XWiki pull of ${label} finished: ${parts.join("; ")}.`, counts.failed > 0 || conflicts.length > 0 || kept.length > 0, 10000);
 		}
 	}
 

@@ -136,7 +136,7 @@ The letter at the right of each row tells what was found, and its tooltip gives 
 | --- | --- |
 | **U** (blue) | Updated on XWiki: the page has a newer version. Also when only comments or attachments are new (the text of the note stays), and for notes pulled before mentions were shown as links. |
 | **C** (red) | Changed on both sides: the page changed, and the note was edited since its last sync. |
-| **R** (grey) | Removed: the page is no longer on XWiki, or you cannot see it. It cannot be selected. |
+| **R** (grey) | Removed: the page is no longer on XWiki. **Pull** looks the page up again after a confirmation and, when it is still gone, moves the note to the trash with the folders this leaves empty; a note edited in the vault since its last sync is kept. Nothing is deleted on XWiki. |
 | **A** (green) | Added on XWiki: the page is not in the vault yet (*Whole space* only). Pulling imports it, like a space sync. |
 
 - The list shows the result of the last check; check again to update it. Notes that are pulled or published leave

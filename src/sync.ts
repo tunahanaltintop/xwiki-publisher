@@ -981,6 +981,18 @@ export class SyncService {
 		if (managed) await this.removeEmptyFolders(oldParent);
 	}
 
+	/**
+	 * Moves a synced note whose page was deleted on XWiki to the trash, and the folders this leaves empty. Its sync
+	 * record goes first, so the deletion is not offered for publishing: the page is already gone.
+	 */
+	async removeGone(file: TFile): Promise<void> {
+		const parent = file.parent;
+		delete this.host.syncState[file.path];
+		await this.save();
+		await this.app.fileManager.trashFile(file);
+		await this.removeEmptyFolders(parent);
+	}
+
 	/** Removes folders of the sync folder that a move left empty. */
 	private async removeEmptyFolders(folder: TFolder | null): Promise<void> {
 		while (folder && !folder.isRoot() && folder.path !== this.syncFolder && this.inSyncFolder(folder.path) && folder.children.length === 0) {

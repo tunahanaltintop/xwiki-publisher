@@ -63,7 +63,9 @@ const CHECK_SCOPES: { value: CheckScope; label: string }[] = [
 function incomingTooltip(change: IncomingChange): string {
 	const state = change.state;
 	const versions = `version ${change.version} → ${change.remoteVersion ?? "?"}`;
-	if (state.status === "missing") return "Removed: the page is no longer on XWiki, or you cannot see it. Nothing to pull.";
+	if (state.status === "missing") {
+		return "Removed: the page is no longer on XWiki. Pulling looks it up again and, when it is still gone, moves the note to the trash, unless the note was edited in the vault.";
+	}
 	if (state.status === "new") {
 		return change.file
 			? `On XWiki (version ${change.remoteVersion ?? "?"}), and the note at this path was never synced with it: pulling compares them, and keeps both when they differ`
@@ -135,7 +137,7 @@ export class XWikiPanelView extends ItemView {
 	private readonly incomingSection: Section<IncomingChange> = {
 		key: "in:",
 		selected: this.selectedIncoming,
-		selectable: (change) => change.state.status !== "missing",
+		selectable: (change) => change.state.status !== "missing" || change.file !== null,
 		mark: (row, change) => {
 			const badge = row.createSpan({ cls: `xwiki-change-status mod-incoming-${change.state.status}`, text: INCOMING_LETTER[change.state.status] });
 			setTooltip(badge, incomingTooltip(change));
