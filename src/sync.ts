@@ -467,6 +467,16 @@ export class SyncService {
 		return this.host.syncState[file.path]?.version;
 	}
 
+	/**
+	 * Whether the page still has the text it had at the last sync of the note: at the same version, or at a newer one
+	 * made by comments or by tools that only record something on the page. `false` for records without the text.
+	 */
+	remoteUnchanged(file: TFile, remote: RemotePage): boolean {
+		const record = this.host.syncState[file.path];
+		if (!record) return false;
+		return record.version === remote.version || (record.remoteHash !== undefined && record.remoteHash === contentHash(remote.content));
+	}
+
 	private attachmentKey(location: PageLocation, name: string): string {
 		return `${serializeReference(location)}|${name}`;
 	}

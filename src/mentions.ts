@@ -204,6 +204,52 @@ export function anchorMentionLinks(note: string, baseUrl: string, page: string):
 	return out + note.slice(from);
 }
 
+/**
+ * A login written as plain text (`@banu.baysal`), as teams fill the owner and reviewer cells of a document. Only
+ * after a space, a cell separator or an opening parenthesis, so e-mail addresses and paths are not read as one.
+ * A final dot ends the sentence, not the login.
+ */
+const PLAIN = /(^|[\s|(])@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?)(?![A-Za-z0-9_@-])/gm;
+
+/** Places of the plain logins of a note, leaving out code, `%%comments%%` and footnotes of inline comments. */
+function plainMentions(note: string): { index: number; length: number; login: string }[] {
+	const skipped = new Uint8Array(note.length);
+	for (const match of note.matchAll(NOT_PUBLISHED)) skipped.fill(1, match.index ?? 0, (match.index ?? 0) + match[0].length);
+	const found: { index: number; length: number; login: string }[] = [];
+	for (const match of note.matchAll(PLAIN)) {
+		const index = (match.index ?? 0) + match[1].length;
+		if (!skipped[index]) found.push({ index, length: match[2].length + 1, login: match[2] });
+	}
+	return found;
+}
+
+/** The logins written as plain text in a note (`@banu.baysal`), each once: which are users is for XWiki to say. */
+export function plainMentionLogins(note: string): string[] {
+	return [...new Set(plainMentions(note).map((mention) => mention.login))];
+}
+
+/** Reference of the profile of a user by login: `XWiki.banu\.baysal`. */
+export function userReference(login: string): string {
+	return serializeReference({ spaces: [USER_SPACE], page: login });
+}
+
+/**
+ * Writes the plain logins of a note that are users of the wiki (`names`: login -> name of the user) as mention links,
+ * which publishing writes as mention macros. Other logins stay text.
+ */
+export function plainMentionsToLinks(note: string, baseUrl: string, names: Map<string, string>): string {
+	let out = "";
+	let from = 0;
+	for (const { index, length, login } of plainMentions(note)) {
+		const name = names.get(login);
+		const link = name === undefined ? null : mentionLink(baseUrl, { reference: userReference(login), style: DEFAULT_STYLE }, name);
+		if (link === null) continue;
+		out += note.slice(from, index) + link;
+		from = index + length;
+	}
+	return out + note.slice(from);
+}
+
 /** Text of a link, with what would end it or split a table cell escaped. */
 function escapeLabel(label: string): string {
 	return label.replace(/[\\[\]|]/g, "\\$&");

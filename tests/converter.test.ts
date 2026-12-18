@@ -83,3 +83,41 @@ test("embedded files that are not images are links marked as embeds", () => {
 	const { markdown } = convertNote("![[doc.pdf]] ![[doc.pdf|Plan]] [[doc.pdf]]", resolve, { xwikiReferences: true });
 	assert.equal(markdown, '[[doc.pdf|attach:doc.pdf|class="obsidian-embed"]] [[Plan|attach:doc.pdf|class="obsidian-embed"]] [[attach:doc.pdf]]\n');
 });
+
+test("writes links in table cells without pipes, which XWiki does not read inside wiki links", () => {
+	const pages: LinkResolver = (linkpath) =>
+		linkpath === "Other"
+			? { kind: "page", url: "https://w/bin/view/S/Other/", reference: "S.Other.WebHome", headings: ["Intro"] }
+			: resolve(linkpath);
+	const input = [
+		"[[Other|out]]",
+		"",
+		"| A | B |",
+		"| --- | --- |",
+		"| x | **[[Other\\|that]]** and [[Other#Intro\\|intro]]<br>[[doc.pdf\\|Plan]] [[#Top\\|top]] |",
+		"",
+		"[[Other|after]]",
+	].join("\n");
+	const { markdown, attachments } = convertNote(input, pages, { xwikiReferences: true });
+	assert.equal(
+		markdown,
+		[
+			"[[out|doc:S.Other.WebHome]]",
+			"",
+			"| A | B |",
+			"| --- | --- |",
+			"| x | **[that](https://w/bin/view/S/Other/)** and [intro](https://w/bin/view/S/Other/#HIntro)<br>[Plan](https://w/bin/download/S/P/WebHome/doc.pdf) [top](#HTop) |",
+			"",
+			"[[after|doc:S.Other.WebHome]]",
+			"",
+		].join("\n"),
+	);
+	assert.ok(!markdown.split("\n")[4].includes("\\|"));
+	assert.equal(attachments.get("doc.pdf"), "doc.pdf");
+});
+
+test("lists the embedded files that are not in the vault", () => {
+	const { markdown, missing } = convertNote("![[img.png]] ![[gone.png]] ![](lost.png) ![[Missing]] [[nolink]] ![w](https://e.com/a.png)", resolve, { xwikiReferences: true });
+	assert.deepEqual(missing, ["gone.png", "Missing", "lost.png"]);
+	assert.equal(markdown, "![[img.png]] !gone.png ![](lost.png) !Missing nolink ![w](https://e.com/a.png)\n");
+});

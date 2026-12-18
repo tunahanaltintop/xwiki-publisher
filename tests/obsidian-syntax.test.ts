@@ -19,7 +19,9 @@ const backward: ReverseResolver = (target, image) => {
 	if (target === `${XWIKI_LINK}${encodeURIComponent(`doc:${OTHER}`)}` || target === `${XWIKI_LINK}${encodeURIComponent(OTHER)}`) {
 		return { kind: "note", linktext: "Other", basename: "Other", headings: ["Giriş", "Giriş"], blocks: ["abc123"] };
 	}
-	if (target === `${XWIKI_IMAGE}${encodeURIComponent("img.png")}` || (image && target === "img.png")) return { kind: "attachment", name: "img.png" };
+	// Links in table cells are published as URLs, which the sync resolves to notes and attachments.
+	if (target === "https://w/bin/view/S/Other/") return { kind: "note", linktext: "Other", basename: "Other", headings: ["Giriş", "Giriş"], blocks: ["abc123"] };
+	if (target === `${XWIKI_IMAGE}${encodeURIComponent("img.png")}` || (image && target === "img.png") || target === IMG) return { kind: "attachment", name: "img.png" };
 	return null;
 };
 
@@ -67,12 +69,7 @@ const ROUND_TRIPS: [string, string, string][] = [
 	["footnote", "Metin[^1] ve devamı[^2].\n\n[^1]: Birinci not.\n[^2]: İkinci [[Other]] notu.", "Metin{{footnote}}Birinci not.{{/footnote}} ve devamı{{footnote}}İkinci [[Other|doc:S.Other.WebHome]] notu.{{/footnote}}."],
 	["single line breaks", "Satır bir\nSatır iki\n\n- madde\n  devamı", "Satır bir  \nSatır iki\n\n- madde  \n  devamı"],
 	["characters Markdown 1.2 reads as syntax", "Yaklaşık ~5 gün, H~2~O ve 2^10^.\n: tanım değil\n*[KYS]: kısaltma değil", "Yaklaşık &#126;5 gün, H&#126;2&#126;O ve 2&#94;10&#94;.  \n&#58; tanım değil  \n&#42;[KYS]: kısaltma değil"],
-	["table with aliased link", "| A | B |\n| --- | --- |\n| [[Other\\|takma]] |  |", "| A | B |\n| --- | --- |\n| [[takma\\|doc:S.Other.WebHome]] | &nbsp; |"],
-	[
-		"table with heading link and sized image",
-		"| A | B |\n| --- | --- |\n| [[Other#Giriş]] | ![[img.png\\|300]] |",
-		'| A | B |\n| --- | --- |\n| [[Other > Giriş\\|doc:S.Other.WebHome\\|anchor="HGiri15F"]] | {{content syntax="xwiki/2.1"}}[[image:img.png\\|\\|width="300"]]{{/content}} |',
-	],
+	["table with aliased link", "| A | B |\n| --- | --- |\n| [[Other\\|takma]] |  |", "| A | B |\n| --- | --- |\n| [takma](https://w/bin/view/S/Other/) | &nbsp; |"],
 	["strikethrough and code stay", "~~eski~~ `a~b ==c==`", "~~eski~~ `a~b ==c==`"],
 	[
 		"unclosed macro tags",
@@ -88,6 +85,14 @@ for (const [name, note, xwiki] of ROUND_TRIPS) {
 		assert.equal(pull(published), `${note}\n`);
 	});
 }
+
+test("links and images in table cells are published as Markdown and come back as wiki links and embeds", () => {
+	const note = "| A | B |\n| --- | --- |\n| [[Other#Giriş]] | ![[img.png]] ![[img.png\\|300]] |";
+	const published = publish(note);
+	assert.equal(published, `| A | B |\n| --- | --- |\n| [Other > Giriş](https://w/bin/view/S/Other/#HGiri15F) | ![img.png](${IMG}) ![img.png](${IMG}) |\n`);
+	// The size of an image is not published in a table.
+	assert.equal(pull(published), "| A | B |\n| --- | --- |\n| [[Other#Giriş]] | ![[img.png]] ![[img.png]] |\n");
+});
 
 test("comments are removed by default and can be kept as comment macros", () => {
 	const note = "Görünür %%gizli not%% metin.\n\n%%\nçok satırlı\n%%";

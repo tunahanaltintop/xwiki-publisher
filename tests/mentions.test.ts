@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { convertNote } from "../src/converter.ts";
 import { convertFromXWiki } from "../src/reverse.ts";
-import { anchorMentionLinks, brokenMentions, linksToMentions, mentionsForEditing, mentionLink, mentionNames, mentionReferences, mentionsToLinks, newMentionMacro, parseMentionUrl, parseUsers } from "../src/mentions.ts";
+import { anchorMentionLinks, brokenMentions, linksToMentions, mentionsForEditing, mentionLink, mentionNames, mentionReferences, mentionsToLinks, newMentionMacro, parseMentionUrl, parseUsers, plainMentionLogins, plainMentionsToLinks, userReference } from "../src/mentions.ts";
 
 const BASE = "https://wiki.example.com/";
 const PROFILE = "https://wiki.example.com/bin/view/XWiki";
@@ -193,4 +193,31 @@ test("comments are edited with their mentions shown as names, and sent back with
 	let sent = text;
 	for (const mention of mentions) sent = sent.split(mention.shown).join(mention.macro);
 	assert.equal(sent, source);
+});
+
+test("plain logins of users are written as mention links, which publish as mention macros", () => {
+	const note = [
+		"| Doküman Sahibi | @jane.doe |",
+		"| Test Ekibi | @asmith @nobody |",
+		"",
+		"Mail jane@example.com, `@jane.doe` in code, (@asmith). Ask @jane.doe.",
+	].join("\n");
+	assert.deepEqual(plainMentionLogins(note), ["jane.doe", "asmith", "nobody"]);
+	const names = new Map([
+		["jane.doe", "Jane Doe"],
+		["asmith", "Alex SMITH"],
+	]);
+	const linked = plainMentionsToLinks(note, BASE, names);
+	assert.equal(
+		linked,
+		[
+			`| Doküman Sahibi | [@Jane Doe](${PROFILE}/jane.doe) |`,
+			`| Test Ekibi | [@Alex SMITH](${PROFILE}/asmith) @nobody |`,
+			"",
+			`Mail jane@example.com, \`@jane.doe\` in code, ([@Alex SMITH](${PROFILE}/asmith)). Ask [@Jane Doe](${PROFILE}/jane.doe).`,
+		].join("\n"),
+	);
+	const published = convertNote(linked, () => null, { mentions: { baseUrl: BASE } }).markdown;
+	assert.match(published, /^\| Doküman Sahibi \| \{\{mention reference="XWiki\.jane\\\.doe" style="FULL_NAME" anchor="XWiki-jane-doe-[a-z0-9]{6}"\/\}\} \|$/m);
+	assert.equal(userReference("jane.doe"), "XWiki.jane\\.doe");
 });

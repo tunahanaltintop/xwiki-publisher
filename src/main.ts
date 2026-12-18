@@ -27,7 +27,17 @@ import { commentAt, commentsBelow, CommentThread, selectionOnPage } from "./inli
 import { issueLink, issueMacro, issuesForEditing, keyPrefixes, WorkPackage } from "./issues";
 import { WorkPackageModal, WorkPackageSuggest, WorkPackageSuggestHost } from "./issue-modal";
 import { MentionHost, MentionModal, MentionSuggest } from "./mention-suggest";
-import { anchorMentionLinks, mentionLink, mentionReferences, mentionsForEditing, MentionUser, newMentionMacro } from "./mentions";
+import {
+	anchorMentionLinks,
+	mentionLink,
+	mentionReferences,
+	mentionsForEditing,
+	MentionUser,
+	newMentionMacro,
+	plainMentionLogins,
+	plainMentionsToLinks,
+	userReference,
+} from "./mentions";
 import { describeLinks, failedReport, LinkReport, syncPageLinks, workPackagesIn } from "./openproject";
 import { OpenProjectClient } from "./openproject-client";
 import { DEFAULT_SETTINGS, hardLineBreaks, XWikiPublisherSettings, XWikiPublisherSettingTab } from "./settings";
@@ -53,6 +63,8 @@ interface NotePublishResult {
 	uploaded: number;
 	/** Attachments that could not be uploaded. */
 	failed: string[];
+	/** Files the note embeds that are not in the vault: the page shows their name as text. */
+	missing?: string[];
 	/** What changed in OpenProject; `null` when the page has no work package links or OpenProject is not set up. */
 	links: LinkReport | null;
 }
@@ -546,6 +558,9 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 		if (!remote) return "Page does not exist on XWiki yet.";
 		const synced = this.sync.lastSyncedVersion(file);
 		if (!synced) return `Page exists on XWiki (version ${remote.version}); this note was never synced with it.`;
+		if (remote.version !== synced && this.sync.remoteUnchanged(file, remote)) {
+			return `XWiki page text is unchanged since the last sync; its version changed (${synced} → ${remote.version}), by comments for example.`;
+		}
 		return remote.version === synced
 			? `XWiki page is unchanged since the last sync (version ${remote.version}).`
 			: `XWiki page changed: version ${synced} → ${remote.version}. Pull to get the changes.`;
@@ -767,7 +782,8 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			if (convert !== true) return "cancelled";
 		}
 		const synced = this.sync.lastSyncedVersion(file);
-		if (!synced || remote.version === synced) return null;
+		// A new version whose text is the one last synced (comments added, a link recorded by another tool) loses nothing.
+		if (!synced || this.sync.remoteUnchanged(file, remote)) return null;
 		if (mode === "skip") return "changed on XWiki";
 		const answer = await choose(
 			this.app,
@@ -813,13 +829,36 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			let message = `${result.outcome === "created" ? "Created" : "Updated"} XWiki page "${file.basename}".`;
 			if (result.uploaded > 0) message += ` ${result.uploaded} attachment(s) uploaded.`;
 			if (result.failed.length > 0) message += ` Failed to upload: ${result.failed.join(", ")}.`;
-			this.report(message, result.failed.length > 0);
+			if (result.missing?.length) message += ` Not in the vault, shown as text: ${result.missing.join(", ")}.`;
+			this.report(message, result.failed.length > 0 || Boolean(result.missing?.length));
 			if (result.links) this.report(describeLinks(file.basename, result.links), result.links.failed.length > 0, 10000);
 		} catch (error) {
 			notice.hide();
 			console.error("XWiki Publisher: publish failed", error);
 			this.report(`Publishing to XWiki failed: ${errorMessage(error)}`, true);
 		}
+	}
+
+	/**
+	 * Writes the logins of users typed as plain text in a note (`@banu.baysal`) as mention links, as choosing them in
+	 * the `@` suggestions does, so that they are published as mentions. XWiki is asked which logins are users: others,
+	 * and all of them when it cannot be asked, stay text. Returns the new text of the note, or `null` if unchanged.
+	 */
+	private async linkPlainMentions(client: XWikiClient, file: TFile, location: PageLocation, content: string): Promise<string | null> {
+		const baseUrl = this.settings.baseUrl;
+		const logins = plainMentionLogins(stripFrontmatter(content));
+		if (!baseUrl || logins.length === 0) return null;
+		const names = new Map<string, string>();
+		for (const login of logins) {
+			const name = await client.userName(location, userReference(login));
+			if (name !== undefined) names.set(login, name.trim() || login);
+		}
+		if (names.size === 0) return null;
+		return this.changeNote(file, (whole) => {
+			const body = stripFrontmatter(whole);
+			const next = plainMentionsToLinks(body, baseUrl, names);
+			return next === body ? whole : whole.slice(0, whole.length - body.length) + next;
+		});
 	}
 
 	/**
@@ -844,7 +883,8 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 	): Promise<NotePublishResult> {
 		const location = this.sync.locate(file);
 		const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-		const content = options.body ?? (await this.app.vault.cachedRead(file));
+		let content = options.body ?? (await this.app.vault.cachedRead(file));
+		if (options.body === undefined) content = (await this.linkPlainMentions(client, file, location, content)) ?? content;
 
 		const resolve = (linkpath: string): ResolvedLink | null => {
 			const target = this.app.metadataCache.getFirstLinkpathDest(linkpath, file.path);
@@ -859,7 +899,7 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			return { kind: "attachment", vaultPath: target.path, name, url: client.attachmentUrl(location, name) };
 		};
 
-		const { markdown, attachments } = convertNote(content, resolve, {
+		const { markdown, attachments, missing } = convertNote(content, resolve, {
 			hardLineBreaks: hardLineBreaks(this.settings, this.app),
 			comments: this.settings.obsidianComments,
 			xwikiReferences: true,
@@ -873,11 +913,12 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			if (!/^markdown\//i.test(remote.syntax)) throw new Error(`The page is written in ${remote.syntax}. Publish the whole note to turn it into Markdown first.`);
 		}
 		// A page whose mentions XWiki's editor broke is published although the note did not change: that repairs them.
-		const unchanged = remote && remote.version === this.sync.lastSyncedVersion(file) && !this.sync.isLocallyChanged(file, content) && !this.sync.hasBrokenMentions(file);
+		// Comments and other changes that leave the text of the page as it was raise its version only.
+		const unchanged = remote && this.sync.remoteUnchanged(file, remote) && !this.sync.isLocallyChanged(file, content) && !this.sync.hasBrokenMentions(file);
 		if (options.skipUnchanged && remote && unchanged) {
 			options.knownPages?.add(serializeReference(location));
 			// The page stays as it is, but its work packages may not be linked yet: OpenProject may have been set up since.
-			return { outcome: "unchanged", uploaded: 0, failed: [], links: await this.syncWorkPackageLinks(client, location, remote.content, markdown, options.status) };
+			return { outcome: "unchanged", uploaded: 0, failed: [], missing, links: await this.syncWorkPackageLinks(client, location, remote.content, markdown, options.status) };
 		}
 		// A block is published over the version it was compared with, which is checked above.
 		const blocker = options.expectedVersion !== undefined ? null : await this.overwriteBlocker(file, location, remote, options.mode);
@@ -936,7 +977,7 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			this.settleIncoming(file);
 		}
 		const links = await this.syncWorkPackageLinks(client, location, remote?.content ?? "", markdown, options.status);
-		return { outcome: created ? "created" : "updated", uploaded, failed, links };
+		return { outcome: created ? "created" : "updated", uploaded, failed, missing, links };
 	}
 
 	/**
@@ -1053,6 +1094,7 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 		// Notes that failed, grouped by error message: a missing right or a bad token fails every note the same way.
 		const failures = new Map<string, string[]>();
 		const attachmentFailures: string[] = [];
+		const missingFiles: string[] = [];
 		const linkCounts = { linked: 0, existing: 0, removed: 0, failed: 0 };
 		const status = (message: string) => {
 			notice.setMessage(message);
@@ -1087,6 +1129,7 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 						counts[result.outcome]++;
 						if (result.reason) skipped.push(`${file.basename} (${result.reason})`);
 						attachmentFailures.push(...result.failed.map((attachment) => `${file.basename}/${attachment}`));
+						missingFiles.push(...(result.missing ?? []).map((name) => `${file.basename}/${name}`));
 						countLinks(file.basename, result.links);
 					} catch (error) {
 						console.error(`XWiki Publisher: failed to publish ${file.path}`, error);
@@ -1132,6 +1175,7 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 					? `${counts.failed} failed: ${[...failures].map(([message, names]) => `${names.join(", ")}: ${message}`).join("; ")}`
 					: "",
 				attachmentFailures.length > 0 ? `attachments not uploaded: ${attachmentFailures.join(", ")}` : "",
+				missingFiles.length > 0 ? `embedded files not in the vault, shown as text: ${missingFiles.join(", ")}` : "",
 				linkCounts.linked + linkCounts.existing + linkCounts.removed + linkCounts.failed > 0
 					? `OpenProject links: ${linkCounts.linked} added, ${linkCounts.existing} already linked, ${linkCounts.removed} removed, ${linkCounts.failed} failed`
 					: "",
@@ -1139,7 +1183,7 @@ export default class XWikiPublisherPlugin extends Plugin implements MentionHost,
 			].filter(Boolean);
 			this.report(
 				`XWiki publish of ${label} finished: ${parts.join("; ")}.`,
-				counts.skipped > 0 || counts.failed > 0 || attachmentFailures.length > 0 || linkCounts.failed > 0,
+				counts.skipped > 0 || counts.failed > 0 || attachmentFailures.length > 0 || missingFiles.length > 0 || linkCounts.failed > 0,
 				10000,
 			);
 		} catch (error) {

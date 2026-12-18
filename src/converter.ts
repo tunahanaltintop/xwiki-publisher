@@ -62,6 +62,8 @@ export interface ConvertResult {
 	markdown: string;
 	/** Attachments referenced by the note: attachment name -> vault path. */
 	attachments: Map<string, string>;
+	/** Files embedded in the note (`![[x.png]]`) that are not in the vault: XWiki gets their name as text. */
+	missing: string[];
 }
 
 const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "avif"]);
@@ -151,8 +153,9 @@ function splitTableRow(line: string): string[] {
 export const EMPTY_CELL = "&nbsp;";
 
 /**
- * Pipes left inside a cell are those of wiki links and macros (`[[label|doc:Page]]`): the table parser would read
- * them as cell separators, so they are escaped (`\|`), which the parser turns back into `|` before the links.
+ * Pipes left inside a cell (in macro parameters, `{{m p="a|b"/}}`) would be read by the table parser as cell
+ * separators, so they are escaped (`\|`). Links in tables are written without pipes (see `convertLinks`): the parser
+ * does not unescape them inside wiki links.
  */
 function escapeCellPipes(cell: string): string {
 	return cell.replace(/\\\||\|/g, (pipe) => (pipe === "|" ? "\\|" : pipe));
@@ -164,22 +167,43 @@ function escapeCellPipes(cell: string): string {
  */
 function fillTableCells(text: string): string {
 	const lines = text.split("\n");
+	for (const { header, rows } of findTables(lines)) {
+		const width = splitTableRow(lines[header]).length;
+		for (const row of rows) {
+			const cells = splitTableRow(lines[row]);
+			while (cells.length < width) cells.push("");
+			lines[row] = `| ${cells.map((cell) => escapeCellPipes(cell) || EMPTY_CELL).join(" | ")} |`;
+		}
+	}
+	return lines.join("\n");
+}
+
+/** The tables of the lines: the index of each header row, and of every row but the delimiter, the header included. */
+function findTables(lines: string[]): { header: number; rows: number[] }[] {
+	const tables: { header: number; rows: number[] }[] = [];
 	for (let i = 1; i < lines.length; i++) {
 		const header = splitTableRow(lines[i - 1]);
 		const delimiter = splitTableRow(lines[i]);
 		const isTable =
 			lines[i - 1].includes("|") && delimiter.length === header.length && delimiter.every((cell) => /^:?-+:?$/.test(cell));
 		if (!isTable) continue;
-		const width = header.length;
-		const fill = (line: string) => {
-			const cells = splitTableRow(line);
-			while (cells.length < width) cells.push("");
-			return `| ${cells.map((cell) => escapeCellPipes(cell) || EMPTY_CELL).join(" | ")} |`;
-		};
-		lines[i - 1] = fill(lines[i - 1]);
-		for (let j = i + 1; j < lines.length && lines[j].includes("|") && lines[j].trim(); j++) lines[j] = fill(lines[j]);
+		const rows = [i - 1];
+		let j = i + 1;
+		for (; j < lines.length && lines[j].includes("|") && lines[j].trim(); j++) rows.push(j);
+		tables.push({ header: i - 1, rows });
+		i = j;
 	}
-	return lines.join("\n");
+	return tables;
+}
+
+/** Indexes of the lines that are rows of a table (header and delimiter included). */
+function tableLines(text: string): Set<number> {
+	const lines = new Set<number>();
+	for (const { header, rows } of findTables(text.split("\n"))) {
+		for (const row of rows) lines.add(row);
+		lines.add(header + 1);
+	}
+	return lines;
 }
 
 /** Class of the XWiki link written for an embedded file that is not an image (`![[plan.pdf]]`). */
@@ -193,6 +217,7 @@ const UNSAFE_ATTACHMENT = /[[\]|@\\:{}"~\n]/;
 interface ConvertContext {
 	resolve: LinkResolver;
 	attachments: Map<string, string>;
+	missing: Set<string>;
 	/** Headings of the note being converted, for links to its own headings (`[[#Heading]]`). */
 	headings: string[];
 	references: boolean;
@@ -258,10 +283,23 @@ function convertText(text: string, ctx: ConvertContext): string {
 
 function convertLinks(text: string, ctx: ConvertContext, resolve: LinkResolver, keep: (written: string) => string): string {
 	let out = text;
+	// XWiki's Markdown 1.2 parser does not read escaped pipes (`\|`) inside the wiki links of a table cell: the label
+	// keeps the backslash and the following links of the cell are shown as text; wiki images (`![[x.png]]`) are not
+	// shown there either. Links and images in tables are written without pipes, as Markdown links and images with the
+	// address of the page or file, which a pull turns back into wiki links and embeds. Converting a link does not
+	// add or remove lines, so the line of a link is the same in every pass.
+	const tables = ctx.references ? tableLines(text) : new Set<number>();
+	const at = (offset: number, all: string): ConvertContext => {
+		if (tables.size === 0) return ctx;
+		let line = 0;
+		for (let i = all.indexOf("\n"); i >= 0 && i < offset; i = all.indexOf("\n", i + 1)) line++;
+		return tables.has(line) ? { ...ctx, references: false } : ctx;
+	};
 
 	// Wiki embeds: ![[file]], ![[Note]], ![[Note#Heading]]
-	out = out.replace(/!\[\[([^\]\n]+)\]\]/g, (whole, inner: string) => {
+	out = out.replace(/!\[\[([^\]\n]+)\]\]/g, (whole: string, inner: string, offset: number, all: string) => {
 		const { target, heading, alias } = splitTarget(inner);
+		const local = at(offset, all);
 		const resolved = resolve(target);
 		const label = alias && !isSizeHint(alias) ? alias : lastSegment(target);
 		if (resolved?.kind === "page") {
@@ -271,32 +309,37 @@ function convertLinks(text: string, ctx: ConvertContext, resolve: LinkResolver, 
 				const section = heading ? ` section="${anchorFor(resolved.headings ?? [], heading)}"` : "";
 				return keep(`{{display reference="${resolved.reference}"${section}/}}`);
 			}
-			return keep(pageLink(heading ? `${label} > ${heading}` : label, resolved, heading, ctx));
+			return keep(pageLink(heading ? `${label} > ${heading}` : label, resolved, heading, local));
 		}
 		if (resolved?.kind === "attachment") {
 			if (alias && isSizeHint(alias) && isImage(resolved.name)) {
-				const sized = sizedImage(resolved, alias, ctx);
+				// In a table the image is a Markdown image, without its size: XWiki shows neither wiki images nor the
+				// escaped pipes of the content macro there.
+				const sized = sizedImage(resolved, alias, local);
 				if (sized) return keep(sized);
 			}
-			return keep(attachmentLink(true, label, resolved, ctx));
+			return keep(attachmentLink(true, label, resolved, local));
 		}
+		if (!resolved) ctx.missing.add(target);
 		return whole;
 	});
 
 	// Wiki links: [[Note#Heading|Alias]], [[#Heading]], [[Note#^block]]
-	out = out.replace(/\[\[([^\]\n]+)\]\]/g, (_whole, inner: string) => {
+	out = out.replace(/\[\[([^\]\n]+)\]\]/g, (_whole: string, inner: string, offset: number, all: string) => {
 		const { target, heading, alias } = splitTarget(inner);
+		const local = at(offset, all);
 		const label = alias ?? (heading ? (target ? `${lastSegment(target)} > ${heading}` : heading) : lastSegment(target));
-		if (!target) return heading ? keep(samePageLink(label, anchorFor(ctx.headings, heading), ctx)) : label;
+		if (!target) return heading ? keep(samePageLink(label, anchorFor(ctx.headings, heading), local)) : label;
 		const resolved = resolve(target);
 		if (!resolved) return label;
-		return keep(resolved.kind === "page" ? pageLink(label, resolved, heading, ctx) : attachmentLink(false, label, resolved, ctx));
+		return keep(resolved.kind === "page" ? pageLink(label, resolved, heading, local) : attachmentLink(false, label, resolved, local));
 	});
 
 	// Standard Markdown links/images pointing to local vault files.
 	out = out.replace(
 		/(!?)\[([^\]\n]*)\]\((?:<([^>\n]+)>|([^)\s]+))(\s+"[^"\n]*")?\)/g,
-		(whole, bang: string, label: string, angled?: string, plain?: string) => {
+		(whole: string, bang: string, label: string, angled: string | undefined, plain: string | undefined, _title: string | undefined, offset: number, all: string) => {
+			const local = at(offset, all);
 			const raw = angled ?? plain ?? "";
 			if (isExternal(raw)) return whole;
 			let decoded = raw;
@@ -309,10 +352,13 @@ function convertLinks(text: string, ctx: ConvertContext, resolve: LinkResolver, 
 			const target = hash >= 0 ? decoded.slice(0, hash) : decoded;
 			if (!target) return whole;
 			const resolved = resolve(target);
-			if (!resolved) return whole;
+			if (!resolved) {
+				if (bang === "!") ctx.missing.add(target);
+				return whole;
+			}
 			const text = label || lastSegment(target);
-			if (resolved.kind === "attachment") return keep(attachmentLink(bang === "!", text, resolved, ctx));
-			return keep(pageLink(text, resolved, hash >= 0 ? decoded.slice(hash + 1) || undefined : undefined, ctx));
+			if (resolved.kind === "attachment") return keep(attachmentLink(bang === "!", text, resolved, local));
+			return keep(pageLink(text, resolved, hash >= 0 ? decoded.slice(hash + 1) || undefined : undefined, local));
 		},
 	);
 
@@ -409,7 +455,7 @@ export function stripInlineComments(markdown: string): string {
  * written as XWiki constructs that `convertFromXWiki` turns back into the same syntax (see `obsidian-syntax.ts`).
  */
 export function convertNote(content: string, resolve: LinkResolver, options: ConvertOptions = {}): ConvertResult {
-	const ctx: ConvertContext = { resolve, attachments: new Map(), headings: [], references: options.xwikiReferences ?? false };
+	const ctx: ConvertContext = { resolve, attachments: new Map(), missing: new Set(), headings: [], references: options.xwikiReferences ?? false };
 	// The comments of the page live on XWiki, next to its content: what a pull shows of them is not published.
 	const body = stripInlineComments(stripFrontmatter(content));
 	ctx.headings = extractHeadings(body);
@@ -434,5 +480,5 @@ export function convertNote(content: string, resolve: LinkResolver, options: Con
 		if (options.hardLineBreaks) out = hardenLineBreaks(out);
 		return fillTableCells(out);
 	});
-	return { markdown: markdown.trim() + "\n", attachments: ctx.attachments };
+	return { markdown: markdown.trim() + "\n", attachments: ctx.attachments, missing: [...ctx.missing] };
 }
