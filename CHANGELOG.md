@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.13.0
+
+- **Links and images in tables**: links to pages and files, and images, in table cells are published as Markdown links and images with the address of the page or file. XWiki did not read the escaped `\|` of wiki links in a cell: the label kept a backslash and the following links of the cell were shown as text, and wiki images were not shown at all. A pull turns them back into wiki links and embeds. An image with a size (`![[a.png\|300]]`) is published without its size in a table. Pages published before are fixed by publishing their notes again.
+- **Logins as mentions**: a login typed as plain text (`@jane.doe`), as in the owner and reviewer cells of a document, is written in the note as a mention link with the user's name when XWiki knows the user, and published as a mention; XWiki notifies the user once. Other `@` words stay text.
+- **Comments are not changes**: a page whose version changed while its text did not, because comments were added or another tool recorded a link on it, no longer raises *XWiki page changed* when its note is published, and folder publishing leaves it alone when the note did not change either.
+- **Missing embedded files**: publishing names the files a note embeds that are not in the vault (`![[x.png]]`), which the page shows as text.
+
 ## 1.12.0
 
 - **Pulling deletions**: notes listed as **R** in *Incoming from XWiki*, whose page is no longer on XWiki, and the folders above them can be selected. **Pull** asks for a confirmation, looks each page up again, and moves the notes whose page is still gone to the trash, children first, with the folders this leaves empty. A note edited in the vault since its last sync is kept and named in the report; a page that came back is pulled instead. These notes are not listed as deletions to publish: nothing is deleted on XWiki.
